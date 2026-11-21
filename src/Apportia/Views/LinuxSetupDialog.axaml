@@ -87,6 +87,8 @@
                            Foreground="{DynamicResource AppTextBrush}" />
                 <ComboBox x:Name="VersionCombo" HorizontalAlignment="Stretch"
                           SelectionChanged="OnVersionChanged" />
+                <ComboBox x:Name="VariantCombo" HorizontalAlignment="Stretch"
+                          SelectionChanged="OnVariantChanged" />
                 <TextBlock x:Name="VersionHint"
                            FontSize="11" TextWrapping="Wrap"
                            Foreground="{DynamicResource AppTextBrush}"

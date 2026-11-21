@@ -20,9 +20,11 @@ public partial class LinuxSetupDialog : Window
 
     private CancellationTokenSource? _downloadCts;
     private string _initialMode = string.Empty;
+    private string _initialVariant = string.Empty;
     private string _initialVersion = string.Empty;
     private IReadOnlyList<WineRunnerRelease> _releases = [];
     private bool _releasesRequested;
+    private bool _suppressVariantReload;
     private bool _updateAvailable;
 
     public LinuxSetupDialog()
@@ -39,6 +41,7 @@ public partial class LinuxSetupDialog : Window
         var settings = SettingsService.Load();
         _initialMode = settings.WineMode;
         _initialVersion = settings.WineVersion;
+        _initialVariant = settings.WineVariant;
         var systemAvailable = WineService.IsSystemWineAvailable();
 
         SystemWinePanel.IsVisible = systemAvailable;
@@ -78,6 +81,13 @@ public partial class LinuxSetupDialog : Window
 
     private void OnVersionChanged(object? sender, SelectionChangedEventArgs e)
     {
+        if (!_suppressVariantReload)
+            PopulateVariantCombo();
+        RefreshSaveButtonLabel();
+    }
+
+    private void OnVariantChanged(object? sender, SelectionChangedEventArgs e)
+    {
         RefreshSaveButtonLabel();
     }
 
@@ -97,8 +107,16 @@ public partial class LinuxSetupDialog : Window
             return false;
         if (!_initialMode.Equals("Bundled", StringComparison.OrdinalIgnoreCase))
             return false;
-        var picked = VersionCombo.SelectedItem as string;
-        return picked is not null && picked.Equals(_initialVersion, StringComparison.OrdinalIgnoreCase);
+        var picked = SelectedVersion();
+        if (picked is null || !picked.Equals(_initialVersion, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var variant = SelectedVariant();
+        return variant is not null && variant.Equals(_initialVariant, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string? SelectedVariant()
+    {
+        return (VariantCombo.SelectedItem as VariantItem)?.Key;
     }
 
     private void CheckForUpdate()
@@ -108,7 +126,7 @@ public partial class LinuxSetupDialog : Window
             return;
         if (!_initialMode.Equals("Bundled", StringComparison.OrdinalIgnoreCase))
             return;
-        var latest = WineRunnersClient.PickRelease(_releases, LatestKey);
+        var latest = WineRunnersClient.PickRelease(_releases, LatestKey, _initialVariant);
         if (latest is null)
             return;
         var installed = WineService.ResolveActiveRunnerDir();
@@ -154,19 +172,57 @@ public partial class LinuxSetupDialog : Window
 
     private void PopulateVersionCombo()
     {
-        List<string> items =
+        List<string> versions =
         [
             LatestKey,
-            .. _releases.Select(r => r.Version)
+            .. WineRunnersClient.Versions(_releases)
         ];
+        var items = versions.Select(v => new VersionItem(v, FormatVersionLabel(v))).ToList();
+        _suppressVariantReload = true;
         VersionCombo.ItemsSource = items;
 
         var settings = SettingsService.Load();
-        var idx = items.FindIndex(v => v.Equals(settings.WineVersion, StringComparison.OrdinalIgnoreCase));
+        var idx = items.FindIndex(v => v.Key.Equals(settings.WineVersion, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+            idx = items.FindIndex(v => v.Key.Equals(WineRunnersClient.RecommendedVersion, StringComparison.OrdinalIgnoreCase));
         VersionCombo.SelectedIndex = idx >= 0 ? idx : 0;
+        _suppressVariantReload = false;
         VersionHint.Text = UiText.Dialog.LinuxLatestHint;
+        PopulateVariantCombo();
         CheckForUpdate();
         RefreshSaveButtonLabel();
+    }
+
+    private static string FormatVersionLabel(string version)
+    {
+        return version.Equals(WineRunnersClient.RecommendedVersion, StringComparison.OrdinalIgnoreCase)
+            ? $"{version} (recommended)"
+            : version;
+    }
+
+    private string? SelectedVersion()
+    {
+        return (VersionCombo.SelectedItem as VersionItem)?.Key;
+    }
+
+    private void PopulateVariantCombo()
+    {
+        var pickedVersion = SelectedVersion() ?? LatestKey;
+        var variantKeys = WineRunnersClient.VariantsFor(_releases, pickedVersion);
+        var items = variantKeys.Select(v => new VariantItem(v, WineRunnersClient.VariantLabel(v))).ToList();
+        VariantCombo.ItemsSource = items;
+        VariantCombo.IsEnabled = items.Count > 0;
+        if (items.Count == 0)
+        {
+            VariantCombo.SelectedIndex = -1;
+            return;
+        }
+
+        var preferred = _initialVariant;
+        var idx = items.FindIndex(v => v.Key.Equals(preferred, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+            idx = items.FindIndex(v => v.Key.Equals(WineRunnersClient.DefaultVariant, StringComparison.OrdinalIgnoreCase));
+        VariantCombo.SelectedIndex = idx >= 0 ? idx : 0;
     }
 
     private async void OnRetry(object? sender, RoutedEventArgs e)
@@ -262,8 +318,9 @@ public partial class LinuxSetupDialog : Window
         }
         else
         {
-            var pickedVersion = VersionCombo.SelectedItem as string ?? LatestKey;
-            var release = WineRunnersClient.PickRelease(_releases, pickedVersion);
+            var pickedVersion = SelectedVersion() ?? LatestKey;
+            var pickedVariant = SelectedVariant() ?? WineRunnersClient.DefaultVariant;
+            var release = WineRunnersClient.PickRelease(_releases, pickedVersion, pickedVariant);
             if (release is null)
             {
                 ErrorText.Text = UiText.Dialog.LinuxNoReleases;
@@ -283,6 +340,7 @@ public partial class LinuxSetupDialog : Window
                 return;
 
             settings.WineVersion = pickedVersion;
+            settings.WineVariant = release.Variant;
             SettingsService.Save(settings);
 
             SaveButton.IsEnabled = false;
@@ -434,6 +492,22 @@ public partial class LinuxSetupDialog : Window
         catch
         {
             /* best-effort; leftover files are harmless */
+        }
+    }
+
+    private sealed record VersionItem(string Key, string Label)
+    {
+        public override string ToString()
+        {
+            return Label;
+        }
+    }
+
+    private sealed record VariantItem(string Key, string Label)
+    {
+        public override string ToString()
+        {
+            return Label;
         }
     }
 }

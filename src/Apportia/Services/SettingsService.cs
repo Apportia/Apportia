@@ -57,7 +57,8 @@ public sealed class AppSettings
     public bool LinuxSetupCompleted { get; set; }
     public bool LinuxThemeInfoShown { get; set; }
     public string WineMode { get; set; } = "System";
-    public string WineVersion { get; set; } = "latest";
+    public string WineVersion { get; set; } = WineRunnersClient.RecommendedVersion;
+    public string WineVariant { get; set; } = WineRunnersClient.DefaultVariant;
     public bool WineInstallFonts { get; set; } = true;
     public bool WineApplyTheme { get; set; } = true;
     public Dictionary<string, FilterViewSettings> ViewPresets { get; set; } = new();
@@ -151,7 +152,22 @@ public sealed class AppSettingsConverter : JsonConverter<AppSettings>
                 case nameof(AppSettings.LinuxSetupCompleted): s.LinuxSetupCompleted = reader.GetBoolean(); break;
                 case nameof(AppSettings.LinuxThemeInfoShown): s.LinuxThemeInfoShown = reader.GetBoolean(); break;
                 case nameof(AppSettings.WineMode): s.WineMode = reader.GetString() ?? "System"; break;
-                case nameof(AppSettings.WineVersion): s.WineVersion = reader.GetString() ?? "latest"; break;
+                case nameof(AppSettings.WineVersion):
+                    var raw = reader.GetString() ?? WineRunnersClient.RecommendedVersion;
+                    // Pre-variant settings stored "X.Y-staging" as the version string; split so the
+                    // variant axis is exposed even without an explicit WineVariant property.
+                    if (raw.EndsWith("-staging", StringComparison.OrdinalIgnoreCase))
+                    {
+                        s.WineVersion = raw[..^"-staging".Length];
+                        s.WineVariant = "staging";
+                    }
+                    else
+                    {
+                        s.WineVersion = raw;
+                    }
+
+                    break;
+                case nameof(AppSettings.WineVariant): s.WineVariant = reader.GetString() ?? WineRunnersClient.DefaultVariant; break;
                 case nameof(AppSettings.WineInstallFonts): s.WineInstallFonts = reader.GetBoolean(); break;
                 case nameof(AppSettings.WineApplyTheme): s.WineApplyTheme = reader.GetBoolean(); break;
                 case nameof(AppSettings.ViewPresets):
@@ -195,8 +211,10 @@ public sealed class AppSettingsConverter : JsonConverter<AppSettings>
             writer.WriteBoolean(nameof(s.LinuxThemeInfoShown), true);
         if (s.WineMode != "System")
             writer.WriteString(nameof(s.WineMode), s.WineMode);
-        if (s.WineVersion != "latest")
+        if (s.WineVersion != WineRunnersClient.RecommendedVersion)
             writer.WriteString(nameof(s.WineVersion), s.WineVersion);
+        if (s.WineVariant != WineRunnersClient.DefaultVariant)
+            writer.WriteString(nameof(s.WineVariant), s.WineVariant);
         if (!s.WineInstallFonts)
             writer.WriteBoolean(nameof(s.WineInstallFonts), false);
         if (!s.WineApplyTheme)

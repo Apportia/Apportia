@@ -6,7 +6,7 @@ using Apportia.Text;
 
 namespace Apportia.Services;
 
-public sealed record WineRunnerRelease(string Version, string ArchiveName, string DownloadUrl, bool IsStaging);
+public sealed record WineRunnerRelease(string Version, string Variant, string ArchiveName, string DownloadUrl);
 
 internal sealed class WineReleasesCache
 {
@@ -14,10 +14,17 @@ internal sealed class WineReleasesCache
     public List<WineRunnerRelease> Releases { get; set; } = [];
 }
 
-/// Fetches Kron4ek/Wine-Builds releases (vanilla + staging, 64-bit) and manages
-/// download + extract into Data/Linux/runners/&lt;archive-basename&gt;/.
+/// Fetches Kron4ek/Wine-Builds releases across branches (vanilla / staging / staging-tkg) and
+/// architectures (amd64 / amd64-wow64 / x86). Each (version, variant) pair becomes one release.
+/// Cached to disk for 6h; falls back to stale cache when the GitHub API is unreachable or rate-limited.
 public static partial class WineRunnersClient
 {
+    public const string DefaultVariant = "default";
+
+    // PortableApps launchers crash on startup under Wine 11+ (even wow64), so 10.20
+    // stays pinned and preselected even once it falls off the GitHub window.
+    public const string RecommendedVersion = "10.20";
+
     private const string Repo = "Kron4ek/Wine-Builds";
 
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(6);
@@ -25,34 +32,42 @@ public static partial class WineRunnersClient
     private static readonly string CacheFile =
         Path.Combine(AppContext.BaseDirectory, "Data", "wine_releases.json");
 
-    /// Returns available vanilla + staging 64-bit releases. Newest first; when a version has
-    /// both vanilla and staging, vanilla appears first (staging tends to break normal apps).
-    /// Cached to disk for 6h; falls back to stale cache when the GitHub API is unreachable or
-    /// rate-limited.
+    // Ordered from "recommended" to "niche"; used to sort the variant dropdown and to pick a
+    // sensible fallback when the user's preferred variant isn't available for a given version.
+    private static readonly string[] VariantOrder =
+    [
+        "default", "amd64", "x86",
+        "staging", "staging-amd64", "staging-x86",
+        "staging-tkg", "staging-tkg-amd64", "staging-tkg-x86"
+    ];
+
     public static async Task<IReadOnlyList<WineRunnerRelease>> FetchReleasesAsync(CancellationToken ct = default)
     {
         var cache = LoadCache();
         if (cache != null && DateTime.UtcNow - cache.FetchedAt < CacheTtl)
             return cache.Releases;
 
-        var releases = await GitHubClient.FetchReleasesAsync(Repo, 30, ct);
+        var releases = await GitHubClient.FetchReleasesAsync(Repo, 100, ct);
         if (releases.Count == 0)
             return cache?.Releases ?? [];
 
         var mapped = releases
                      .SelectMany(r => r.Assets.Count > 0 ? r.Assets : SynthesizeAssets(r.TagName))
+                     .Concat(SynthesizeAssets(RecommendedVersion))
                      .Select(a => (Asset: a, Match: AssetNameRegex().Match(a.Name)))
                      .Where(x => x.Match.Success)
                      .Select(x =>
                      {
-                         var staging = x.Match.Groups["staging"].Success;
-                         var version = x.Match.Groups["ver"].Value + (staging ? "-staging" : string.Empty);
-                         return new WineRunnerRelease(version, x.Asset.Name, x.Asset.DownloadUrl, staging);
+                         var branch = x.Match.Groups["branch"].Success ? x.Match.Groups["branch"].Value : null;
+                         var arch = x.Match.Groups["arch"].Value;
+                         var variant = BuildVariant(branch, arch);
+                         var version = x.Match.Groups["ver"].Value;
+                         return new WineRunnerRelease(version, variant, x.Asset.Name, x.Asset.DownloadUrl);
                      })
-                     .GroupBy(r => r.Version)
+                     .GroupBy(r => (r.Version, r.Variant))
                      .Select(g => g.First())
                      .OrderByDescending(r => ParseVersion(r.Version))
-                     .ThenBy(r => r.IsStaging)
+                     .ThenBy(r => VariantRank(r.Variant))
                      .ToList();
 
         if (mapped.Count == 0)
@@ -62,11 +77,55 @@ public static partial class WineRunnersClient
         return mapped;
     }
 
-    /// Atom fallback yields tags without asset lists — reconstruct the two Kron4ek asset
-    /// URLs (vanilla and staging) by convention.
+    private static string BuildVariant(string? branch, string arch)
+    {
+        // amd64-wow64 is the recommended arch (64 + 32-bit via WoW64) so it owns the bare
+        // branch name ("default", "staging", ...); pure amd64 and x86 get explicit suffixes.
+        var archSuffix = arch switch
+        {
+            "amd64" => "amd64",
+            "x86" => "x86",
+            _ => string.Empty
+        };
+        if (branch is null)
+            return string.IsNullOrEmpty(archSuffix) ? "default" : archSuffix;
+        return string.IsNullOrEmpty(archSuffix) ? branch : $"{branch}-{archSuffix}";
+    }
+
+    private static int VariantRank(string variant)
+    {
+        var idx = Array.IndexOf(VariantOrder, variant);
+        return idx >= 0 ? idx : VariantOrder.Length;
+    }
+
+    public static string VariantLabel(string variant)
+    {
+        return variant switch
+        {
+            "default" => "64 + 32-bit (recommended)",
+            "amd64" => "64-bit",
+            "x86" => "32-bit",
+            "staging" => "Staging (64 + 32-bit)",
+            "staging-amd64" => "Staging (64-bit)",
+            "staging-x86" => "Staging (32-bit)",
+            "staging-tkg" => "Staging + Gaming patches (64 + 32-bit)",
+            "staging-tkg-amd64" => "Staging + Gaming patches (64-bit)",
+            "staging-tkg-x86" => "Staging + Gaming patches (32-bit)",
+            _ => variant
+        };
+    }
+
+    /// Atom fallback yields tags without asset lists — reconstruct the known Kron4ek asset URLs
+    /// by convention so a release still appears across all variants.
     private static IEnumerable<GhAsset> SynthesizeAssets(string tag)
     {
-        foreach (var suffix in new[] { "-amd64.tar.xz", "-staging-amd64.tar.xz" })
+        string[] suffixes =
+        [
+            "-amd64.tar.xz", "-amd64-wow64.tar.xz", "-x86.tar.xz",
+            "-staging-amd64.tar.xz", "-staging-amd64-wow64.tar.xz", "-staging-x86.tar.xz",
+            "-staging-tkg-amd64.tar.xz", "-staging-tkg-amd64-wow64.tar.xz", "-staging-tkg-x86.tar.xz"
+        ];
+        foreach (var suffix in suffixes)
         {
             var name = $"wine-{tag}{suffix}";
             yield return new GhAsset
@@ -84,7 +143,13 @@ public static partial class WineRunnersClient
             if (!File.Exists(CacheFile))
                 return null;
             var text = File.ReadAllText(CacheFile);
-            return JsonSerializer.Deserialize(text, WineReleasesJsonContext.Default.WineReleasesCache);
+            var cache = JsonSerializer.Deserialize(text, WineReleasesJsonContext.Default.WineReleasesCache);
+            if (cache is null)
+                return null;
+            // Drop entries whose variant key doesn't match the current naming scheme — avoids
+            // showing raw keys like "wow64" in the dropdown after a key-rename.
+            cache.Releases = cache.Releases.Where(r => Array.IndexOf(VariantOrder, r.Variant) >= 0).ToList();
+            return cache;
         }
         catch
         {
@@ -106,19 +171,73 @@ public static partial class WineRunnersClient
         }
     }
 
-    /// Resolves the release named by version, or the newest vanilla build when "latest".
-    public static WineRunnerRelease? PickRelease(IReadOnlyList<WineRunnerRelease> releases, string version)
+    /// Resolves the release named by (version, variant). When version is "latest" the newest
+    /// version is substituted. When the requested variant isn't available for the chosen version
+    /// falls back to the next entry in VariantOrder that exists for that version.
+    public static WineRunnerRelease? PickRelease(IReadOnlyList<WineRunnerRelease> releases, string version, string variant)
     {
         if (releases.Count == 0)
             return null;
-        if (version.Equals("latest", StringComparison.OrdinalIgnoreCase))
-            return releases.FirstOrDefault(r => !r.IsStaging) ?? releases[0];
-        return releases.FirstOrDefault(r => r.Version.Equals(version, StringComparison.OrdinalIgnoreCase));
+        var resolvedVersion = version.Equals("latest", StringComparison.OrdinalIgnoreCase)
+            ? releases.OrderByDescending(r => ParseVersion(r.Version)).First().Version
+            : version;
+        var forVersion = releases.Where(r => r.Version.Equals(resolvedVersion, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (forVersion.Count == 0)
+            return null;
+        var exact = forVersion.FirstOrDefault(r => r.Variant.Equals(variant, StringComparison.OrdinalIgnoreCase));
+        return exact ?? forVersion.OrderBy(r => VariantRank(r.Variant)).First();
+    }
+
+    /// Returns the variants available for `version` (or the newest version when `version` is "latest"),
+    /// sorted by the canonical VariantOrder.
+    public static IReadOnlyList<string> VariantsFor(IReadOnlyList<WineRunnerRelease> releases, string version)
+    {
+        if (releases.Count == 0)
+            return [];
+        var resolvedVersion = version.Equals("latest", StringComparison.OrdinalIgnoreCase)
+            ? releases.OrderByDescending(r => ParseVersion(r.Version)).First().Version
+            : version;
+        return
+        [
+            .. releases
+               .Where(r => r.Version.Equals(resolvedVersion, StringComparison.OrdinalIgnoreCase))
+               .Select(r => r.Variant)
+               .Distinct()
+               .OrderBy(VariantRank)
+        ];
+    }
+
+    /// Distinct version strings newest-first. To keep the dropdown usable we show the top 5
+    /// entries of the newest major plus the newest entry of every older major — otherwise the
+    /// current major (dozens of point releases) buries older ones like v10 that users may want.
+    public static IReadOnlyList<string> Versions(IReadOnlyList<WineRunnerRelease> releases)
+    {
+        var distinct = releases
+                       .Select(r => r.Version)
+                       .Distinct()
+                       .OrderByDescending(ParseVersion)
+                       .ToList();
+        if (distinct.Count == 0)
+            return distinct;
+
+        var byMajor = distinct
+                      .GroupBy(v => ParseVersion(v).Major)
+                      .OrderByDescending(g => g.Key)
+                      .ToList();
+
+        List<string> result =
+        [
+            .. byMajor[0].Take(5),
+            .. byMajor.Skip(1).Select(group => group.First())
+        ];
+        if (!result.Contains(RecommendedVersion) && distinct.Contains(RecommendedVersion))
+            result.Add(RecommendedVersion);
+        return result;
     }
 
     /// True when Bundled+"latest" is configured, a runner is installed, and the newest available
-    /// release doesn't match the installed one. Returns false on any missing precondition or fetch
-    /// failure so background callers can silently skip signalling.
+    /// release for the configured variant doesn't match the installed one. Returns false on any
+    /// missing precondition or fetch failure so background callers can silently skip signalling.
     public static async Task<bool> HasLatestUpdateAsync(CancellationToken ct = default)
     {
         var settings = SettingsService.Load();
@@ -130,7 +249,7 @@ public static partial class WineRunnersClient
         if (installed is null)
             return false;
         var releases = await FetchReleasesAsync(ct);
-        var latest = PickRelease(releases, "latest");
+        var latest = PickRelease(releases, "latest", settings.WineVariant);
         if (latest is null)
             return false;
         var installedName = Path.GetFileName(installed.TrimEnd(Path.DirectorySeparatorChar));
@@ -293,8 +412,10 @@ public static partial class WineRunnersClient
         return Version.TryParse(core.Contains('.') ? core : core + ".0", out var v) ? v : new Version(0, 0);
     }
 
-    // matches wine-X.Y[.Z][-rc*]-[staging-]amd64.tar.xz  (excludes -wow64, -tkg, -proton, -staging-tkg, etc.)
-    [GeneratedRegex(@"^wine-(?<ver>\d+(\.\d+){1,3}(-rc\d+)?)(-(?<staging>staging))?-amd64\.tar\.xz$", RegexOptions.IgnoreCase)]
+    // Matches wine-X.Y[.Z][-rc*][-staging[-tkg]]-(amd64[-wow64]|x86).tar.xz
+    [GeneratedRegex(
+        @"^wine-(?<ver>\d+(\.\d+){1,3}(-rc\d+)?)(?:-(?<branch>staging(?:-tkg)?))?-(?<arch>amd64(?:-wow64)?|x86)\.tar\.xz$",
+        RegexOptions.IgnoreCase)]
     private static partial Regex AssetNameRegex();
 }
 
