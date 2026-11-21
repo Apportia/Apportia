@@ -315,6 +315,8 @@ public partial class LinuxSetupDialog : Window
                     TryDeleteDir(WineService.FallbackPrefixDir);
                 }
             }
+
+            TryDeleteDir(WineService.RunnersDir);
         }
         else
         {
