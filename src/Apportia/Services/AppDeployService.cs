@@ -345,7 +345,7 @@ public sealed class AppDeployService : IDisposable
         var appDir = Path.GetDirectoryName(exePath)!;
         var sectionName = Path.GetFileNameWithoutExtension(exePath);
         PrepareAppConfig(appDir, sectionName);
-        StartProcess(exePath, cmd);
+        StartProcess(exePath, cmd, sectionName);
     }
 
     private static void PrepareAppConfig(string appDir, string sectionName)
@@ -632,7 +632,7 @@ public sealed class AppDeployService : IDisposable
         return false;
     }
 
-    private static Process? StartProcess(string exePath, CommandLine? cmd = null)
+    private static Process? StartProcess(string exePath, CommandLine? cmd = null, string? sectionName = null)
     {
         var workingDir = Path.GetDirectoryName(exePath) ?? string.Empty;
         ProcessStartInfo psi;
@@ -660,6 +660,8 @@ public sealed class AppDeployService : IDisposable
                     Arguments = $"\"{java}\" {jarArgs}"
                 };
                 WineService.ApplyEnv(psi);
+                if (sectionName is { Length: > 0 })
+                    psi.Environment["SteamAppId"] = sectionName;
             }
             else
             {
@@ -695,6 +697,8 @@ public sealed class AppDeployService : IDisposable
                     Arguments = string.IsNullOrEmpty(mappedArgs) ? $"\"{exePath}\"" : $"\"{exePath}\" {mappedArgs}"
                 };
                 WineService.ApplyEnv(psi);
+                if (sectionName is { Length: > 0 })
+                    psi.Environment["SteamAppId"] = sectionName;
             }
         }
         else
