@@ -1,5 +1,6 @@
 using System.Globalization;
 using Apportia.Platform;
+using Apportia.Platform.AppImage;
 using Apportia.Services;
 using Apportia.Text;
 using Apportia.Ui;
@@ -20,7 +21,7 @@ public partial class CustomAppWindow : Window
     private static readonly HashSet<string> RelevantExtensions =
     [
         with(StringComparer.OrdinalIgnoreCase),
-        ".exe", ".dll", ".bat", ".cmd", ".vbs", ".jar", ".ico", ".png"
+        ".exe", ".dll", ".bat", ".cmd", ".vbs", ".jar", ".appimage", ".ico", ".png"
     ];
 
     private readonly string _appDir = string.Empty;
@@ -35,6 +36,8 @@ public partial class CustomAppWindow : Window
 
     private readonly IReadOnlyDictionary<string, IReadOnlyList<string>> _subCategoriesMap =
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+
+    private string? _appImageIconPath;
 
     private bool _cancelConfirmed;
 
@@ -64,7 +67,9 @@ public partial class CustomAppWindow : Window
         string? presetDownloadPath = null,
         string? presetDownloadFile = null,
         DateTime? presetDownloadFileMtime = null,
-        bool presetUpdateEnabled = true) : this()
+        bool presetUpdateEnabled = true,
+        string? presetDownloadPathCompanion = null,
+        string? presetDownloadFileCompanion = null) : this()
     {
         _subCategoriesMap = subCategoriesMap;
         Title = UiText.Dialog.CustomAppImportTitle;
@@ -82,6 +87,8 @@ public partial class CustomAppWindow : Window
         if (!string.IsNullOrEmpty(DownloadPath))
             WebsiteBox.Text = DownloadPath;
         DownloadFile = presetDownloadFile ?? string.Empty;
+        DownloadPathCompanion = presetDownloadPathCompanion ?? string.Empty;
+        DownloadFileCompanion = presetDownloadFileCompanion ?? string.Empty;
         DownloadFileMtime = presetDownloadFileMtime;
         UpdateEnabled = presetUpdateEnabled;
         var version = presetVersion;
@@ -194,6 +201,8 @@ public partial class CustomAppWindow : Window
     public string IconSourcePath { get; private set; } = string.Empty;
     public string DownloadPath { get; } = string.Empty;
     public string DownloadFile { get; private set; } = string.Empty;
+    public string DownloadPathCompanion { get; } = string.Empty;
+    public string DownloadFileCompanion { get; } = string.Empty;
     public DateTime? DownloadFileMtime { get; private set; }
     public bool? UpdateEnabled { get; private set; }
 
@@ -231,11 +240,26 @@ public partial class CustomAppWindow : Window
 
             var scanned = await Task.Run(() => ScanFiles(folder));
             var exeFiles = GetLaunchableFiles(folder, scanned);
+
+            if (exeFiles.Count == 0)
+            {
+                ExeSourceCombo.ItemsSource = exeFiles;
+                ExeSourceCombo.SelectedIndex = -1;
+                VersionSourceCombo.ItemsSource = Array.Empty<SourceItem>();
+                IconSourceCombo.ItemsSource = Array.Empty<SourceItem>();
+                _appImageIconPath = null;
+                RefreshIconGallery();
+                ShowError(UiText.Dialog.CustomAppNoLaunchableInFolder);
+                return;
+            }
+
+            var appImageMetadata = await TryInspectFirstAppImageAsync(folder);
+
             var versionItems = BuildVersionSourceItems(folder, scanned);
             var sourceItems = BuildSourceItems(folder, scanned);
 
             ExeSourceCombo.ItemsSource = exeFiles;
-            ExeSourceCombo.SelectedIndex = exeFiles.Count > 0 ? 0 : -1;
+            ExeSourceCombo.SelectedIndex = 0;
 
             var selectedExe = ExeSourceCombo.SelectedItem as string;
             if (!_sectionManuallyEdited && !string.IsNullOrEmpty(selectedExe))
@@ -251,6 +275,9 @@ public partial class CustomAppWindow : Window
 
             if (string.IsNullOrWhiteSpace(NameBox.Text))
                 NameBox.Text = Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar));
+
+            if (appImageMetadata is not null)
+                ApplyAppImageMetadata(appImageMetadata, selectedExe);
 
             var appInfoPath = Path.Combine(folder, "App", "AppInfo", "appinfo.ini");
             if (!File.Exists(appInfoPath))
@@ -286,6 +313,101 @@ public partial class CustomAppWindow : Window
         }
     }
 
+    private static async Task<AppImageMetadata?> TryInspectFirstAppImageAsync(string folder)
+    {
+        if (!Directory.Exists(folder))
+            return null;
+        try
+        {
+            var appImage = Directory
+                           .EnumerateFiles(folder, "*.AppImage", SearchOption.TopDirectoryOnly)
+                           .FirstOrDefault();
+            return appImage is null ? null : await AppImageInspector.InspectAsync(appImage);
+        }
+        catch (Exception ex)
+        {
+            Log.Write(string.Format(LogText.Custom.PopulateFromFolderFailedFormat, ex.Message));
+            return null;
+        }
+    }
+
+    private void ApplyAppImageMetadata(AppImageMetadata metadata, string? selectedExe, bool overwrite = false)
+    {
+        if (!string.IsNullOrWhiteSpace(metadata.Name))
+        {
+            NameBox.Text = metadata.Name;
+            if (overwrite || !_sectionManuallyEdited)
+            {
+                var sanitized = CustomAppService.SanitizeSectionName(metadata.Name);
+                if (sanitized.Length >= CustomAppService.MinSectionNameLength)
+                {
+                    _suppressSectionEdit = true;
+                    SectionBox.Text = sanitized;
+                    _suppressSectionEdit = false;
+                    if (overwrite)
+                        _sectionManuallyEdited = false;
+                }
+            }
+        }
+
+        if ((overwrite || string.IsNullOrWhiteSpace(DescriptionBox.Text)) && !string.IsNullOrWhiteSpace(metadata.Comment))
+            DescriptionBox.Text = metadata.Comment;
+
+        if ((overwrite || string.IsNullOrWhiteSpace(WebsiteBox.Text)) && !string.IsNullOrWhiteSpace(metadata.Website))
+            WebsiteBox.Text = metadata.Website;
+
+        if (selectedExe is not null && selectedExe.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+        {
+            var basename = Path.GetFileNameWithoutExtension(selectedExe);
+            var parsedVersion = AppImageFilenameVersion.TryExtract(basename);
+            if (!string.IsNullOrEmpty(parsedVersion))
+            {
+                _rawVersion = parsedVersion;
+                VersionBox.Text = NormalizeVersion(parsedVersion);
+            }
+        }
+
+        if (CategoryCombo.ItemsSource is IReadOnlyList<string> cats)
+        {
+            var mapped = AppImageCategoryMapper.MapFirstMatching(metadata.Categories, cats);
+            if (mapped is not null)
+            {
+                CategoryCombo.SelectedItem = mapped;
+                if (SubCategoryCombo.ItemsSource is IEnumerable<string> subsEnum)
+                {
+                    var subs = subsEnum.Where(s => !string.IsNullOrEmpty(s)).ToList();
+                    var subMatch = AppImageCategoryMapper.MapSubCategory(metadata.GenericName, metadata.Categories, subs);
+                    if (subMatch is not null)
+                        SubCategoryCombo.SelectedItem = subMatch;
+                }
+            }
+        }
+
+        if (!string.IsNullOrEmpty(metadata.IconTempPath) && File.Exists(metadata.IconTempPath))
+        {
+            CleanupAppImageIcon();
+            _appImageIconPath = metadata.IconTempPath;
+            if (!_iconManuallySelected)
+                RefreshIconGallery();
+        }
+    }
+
+    private void CleanupAppImageIcon()
+    {
+        if (string.IsNullOrEmpty(_appImageIconPath))
+            return;
+        try
+        {
+            File.Delete(_appImageIconPath);
+        }
+        catch
+        {
+            /* best-effort cleanup */
+        }
+
+        _appImageIconPath = null;
+    }
+
     private void OnCategorySelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (_initializing)
@@ -293,45 +415,74 @@ public partial class CustomAppWindow : Window
         RefreshSubCategoryCombo(CategoryCombo.SelectedItem as string ?? string.Empty, string.Empty);
     }
 
-    private void OnExeSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    private async void OnExeSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (_initializing)
-            return;
-        if (ExeSourceCombo.SelectedItem is not string exeFile)
-            return;
-
-        if (_isEditMode)
+        try
         {
-            if (exeFile == _initialExe)
-            {
-                NameBox.Text = _initialName;
-                DescriptionBox.Text = _initialDescription;
-            }
-            else
+            if (_initializing)
+                return;
+            if (ExeSourceCombo.SelectedItem is not string exeFile)
+                return;
+
+            var isAppImage = exeFile.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase);
+
+            if (_isEditMode)
             {
                 var exePath = Path.Combine(_appDir, exeFile);
-                if (!File.Exists(exePath))
+                if (isAppImage && File.Exists(exePath))
+                {
+                    await ReinspectAppImageAsync(exePath);
                     return;
-                var (name, desc) = PeReader.ReadVersionInfo(exePath);
-                NameBox.Text = name;
-                DescriptionBox.Text = desc;
+                }
+
+                if (exeFile == _initialExe)
+                {
+                    NameBox.Text = _initialName;
+                    DescriptionBox.Text = _initialDescription;
+                }
+                else if (File.Exists(exePath))
+                {
+                    var (name, desc) = PeReader.ReadVersionInfo(exePath);
+                    NameBox.Text = name;
+                    DescriptionBox.Text = desc;
+                }
+
+                return;
             }
 
-            return;
+            if (!_sectionManuallyEdited)
+                SetSectionBoxFromExe(exeFile);
+
+            var folder = FolderBox.Text;
+            if (string.IsNullOrEmpty(folder))
+                return;
+            var path = Path.Combine(folder, exeFile);
+            if (!File.Exists(path))
+                return;
+
+            if (isAppImage)
+            {
+                await ReinspectAppImageAsync(path);
+                return;
+            }
+
+            var (n, d) = PeReader.ReadVersionInfo(path);
+            NameBox.Text = n;
+            DescriptionBox.Text = d;
         }
+        catch (Exception ex)
+        {
+            Log.Write(string.Format(LogText.Custom.PopulateFromFolderFailedFormat, ex.Message));
+        }
+    }
 
-        if (!_sectionManuallyEdited)
-            SetSectionBoxFromExe(exeFile);
-
-        var folder = FolderBox.Text;
-        if (string.IsNullOrEmpty(folder))
+    private async Task ReinspectAppImageAsync(string appImagePath)
+    {
+        var metadata = await AppImageInspector.InspectAsync(appImagePath);
+        if (metadata is null)
             return;
-        var path = Path.Combine(folder, exeFile);
-        if (!File.Exists(path))
-            return;
-        var (n, d) = PeReader.ReadVersionInfo(path);
-        NameBox.Text = n;
-        DescriptionBox.Text = d;
+        var relative = ExeSourceCombo.SelectedItem as string;
+        ApplyAppImageMetadata(metadata, relative, true);
     }
 
     private void SetSectionBoxFromExe(string exeFile)
@@ -408,6 +559,9 @@ public partial class CustomAppWindow : Window
             }
         }
 
+        if (!string.IsNullOrEmpty(_appImageIconPath) && File.Exists(_appImageIconPath))
+            icons.AddRange(LoadIcons(_appImageIconPath));
+
         if (IconSourceCombo.SelectedItem is SourceItem item && File.Exists(item.FullPath))
             icons.AddRange(LoadIcons(item.FullPath));
 
@@ -434,7 +588,7 @@ public partial class CustomAppWindow : Window
 
     private static List<string> GetLaunchableFiles(string rootDir, Dictionary<string, List<string>> files)
     {
-        return new[] { ".exe", ".jar", ".bat", ".cmd", ".vbs" }
+        return new[] { ".exe", ".jar", ".appimage", ".bat", ".cmd", ".vbs" }
                .SelectMany(ext => files.TryGetValue(ext, out var l) ? l : [])
                .Select(f => Path.GetRelativePath(rootDir, f))
                .OrderBy(f => Path.GetDirectoryName(f) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
@@ -442,9 +596,10 @@ public partial class CustomAppWindow : Window
                {
                    ".exe" => 0,
                    ".jar" => 1,
-                   ".bat" => 2,
-                   ".cmd" => 3,
-                   _ => 4
+                   ".appimage" => 2,
+                   ".bat" => 3,
+                   ".cmd" => 4,
+                   _ => 5
                })
                .ThenBy(f => AppExecutableService.IsSecondaryName(f) ? 1 : 0)
                .ThenBy(f => AppExecutableService.IsAnnotatedName(f) ? 1 : 0)
@@ -893,6 +1048,7 @@ public partial class CustomAppWindow : Window
         base.OnClosed(e);
         if (!Success)
             CleanupTempIcon();
+        CleanupAppImageIcon();
         DisposeGalleryIcons();
     }
 

@@ -687,6 +687,18 @@ public sealed class AppDeployService : IDisposable
                     Arguments = cmd?.Original ?? string.Empty
                 };
             }
+            else if (LinuxBinary.TryResolveAppImage(exePath) is { } appImagePath)
+            {
+                psi = new ProcessStartInfo(appImagePath)
+                {
+                    UseShellExecute = false,
+                    WorkingDirectory = workingDir,
+                    Arguments = cmd?.Original ?? string.Empty
+                };
+                // fallback path for hosts without libfuse; mount route stays fast otherwise
+                if (!IsFuseAvailable())
+                    psi.Environment["APPIMAGE_EXTRACT_AND_RUN"] = "1";
+            }
             else
             {
                 var mappedArgs = cmd?.Mapped;
@@ -712,6 +724,19 @@ public sealed class AppDeployService : IDisposable
         }
 
         return Process.Start(psi);
+    }
+
+    private static bool IsFuseAvailable()
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+        if (!File.Exists("/dev/fuse"))
+            return false;
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        return pathEnv.Split(':', StringSplitOptions.RemoveEmptyEntries)
+                      .Any(dir =>
+                               File.Exists(Path.Combine(dir, "fusermount3")) ||
+                               File.Exists(Path.Combine(dir, "fusermount")));
     }
 }
 

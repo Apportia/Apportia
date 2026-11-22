@@ -2221,11 +2221,43 @@ public partial class MainWindow : Window, IInstallUi
 
     private static void RunCustomApp(AppNode node, CommandLine? cmd = null)
     {
-        var appExe = Path.Combine(CustomAppService.CustomAppsDir, node.SectionName, node.DownloadFile);
-        if (!File.Exists(appExe))
+        var appDir = Path.Combine(CustomAppService.CustomAppsDir, node.SectionName);
+        var appExe = ResolveOsAwareExe(appDir, node.DownloadFile);
+        if (appExe is null)
             return;
         AppDeployService.LaunchApp(appExe, cmd);
         AppUsageService.RecordLaunch(node.SectionName);
+    }
+
+    // paired imports share a basename; swap extensions when the recorded file is missing
+    private static string? ResolveOsAwareExe(string appDir, string downloadFile)
+    {
+        if (downloadFile.Length == 0)
+            return null;
+        var direct = Path.Combine(appDir, downloadFile);
+        if (File.Exists(direct))
+            return direct;
+
+        var baseName = Path.GetFileNameWithoutExtension(downloadFile);
+        if (baseName.Length == 0)
+            return null;
+
+        if (OperatingSystem.IsLinux() &&
+            downloadFile.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            var swap = Path.Combine(appDir, baseName + ".AppImage");
+            if (File.Exists(swap))
+                return swap;
+        }
+        else if (OperatingSystem.IsWindows() &&
+                 downloadFile.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+        {
+            var swap = Path.Combine(appDir, baseName + ".exe");
+            if (File.Exists(swap))
+                return swap;
+        }
+
+        return null;
     }
 
     private async Task TryLaunchWithArgsAsync(AppNode node)
@@ -2482,6 +2514,8 @@ public partial class MainWindow : Window, IInstallUi
             string? presetUpdateDate = null;
             string? presetDownloadPath = null;
             string? presetDownloadFile = null;
+            string? presetDownloadPathCompanion = null;
+            string? presetDownloadFileCompanion = null;
             DateTime? presetDownloadFileMtime = null;
             var presetUpdateEnabled = true;
             if (source == UiText.Button.ImportGitHub)
@@ -2496,6 +2530,8 @@ public partial class MainWindow : Window, IInstallUi
                 presetUpdateDate = gh.UpdateDate;
                 presetDownloadPath = gh.DownloadPath;
                 presetDownloadFile = gh.DownloadFile;
+                presetDownloadPathCompanion = gh.DownloadPathCompanion;
+                presetDownloadFileCompanion = gh.DownloadFileCompanion;
                 presetDownloadFileMtime = gh.DownloadFileMtime;
                 presetUpdateEnabled = gh.UpdateEnabled;
             }
@@ -2503,14 +2539,56 @@ public partial class MainWindow : Window, IInstallUi
             var win = new CustomAppWindow(
                 vm.Categories, vm.SubCategoriesMap,
                 presetFolder, presetVersion, presetDisplayVersion, presetUpdateDate,
-                presetDownloadPath, presetDownloadFile, presetDownloadFileMtime, presetUpdateEnabled);
+                presetDownloadPath, presetDownloadFile, presetDownloadFileMtime, presetUpdateEnabled,
+                presetDownloadPathCompanion, presetDownloadFileCompanion);
             await win.ShowDialog(this);
             if (!win.Success)
                 return;
 
+            var sourceFolder = win.FolderName;
+            var exeFile = win.ExeFile;
+            string? isolationTempFolder = null;
+            string? originalAppImagePath = null;
             try
             {
-                var isInPlace = CustomAppService.IsDirectChildOfCustomApps(win.FolderName);
+                var isInPlace = CustomAppService.IsDirectChildOfCustomApps(sourceFolder);
+
+                if (!isInPlace
+                    && exeFile.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase)
+                    && FolderHasNonAppImageContent(sourceFolder, exeFile))
+                {
+                    var multipleAppImages = CountAppImages(sourceFolder) > 1;
+                    var isolate = multipleAppImages;
+                    if (multipleAppImages)
+                    {
+                        await ShowDialog(
+                            UiText.Dialog.MainImportMultipleAppImagesTitle,
+                            UiText.Dialog.MainImportMultipleAppImagesBody,
+                            UiText.Button.Ok);
+                    }
+                    else
+                    {
+                        var scope = await ShowDialog(
+                            UiText.Dialog.MainImportAppImageScopeTitle,
+                            string.Format(UiText.Dialog.MainImportAppImageScopeBodyFormat, win.Name),
+                            UiText.Button.ImportAppImageOnly, UiText.Button.ImportWholeFolder, UiText.Button.Cancel);
+                        if (scope == UiText.Button.Cancel || string.IsNullOrEmpty(scope))
+                            return;
+                        isolate = scope == UiText.Button.ImportAppImageOnly;
+                    }
+
+                    if (isolate)
+                    {
+                        originalAppImagePath = Path.Combine(sourceFolder, exeFile);
+                        isolationTempFolder = Path.Combine(Path.GetTempPath(), "apportia-import-" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(isolationTempFolder);
+                        var isolatedName = Path.GetFileName(exeFile);
+                        File.Copy(originalAppImagePath, Path.Combine(isolationTempFolder, isolatedName));
+                        sourceFolder = isolationTempFolder;
+                        exeFile = isolatedName;
+                    }
+                }
+
                 var mode = ImportMode.Copy;
                 if (!isInPlace)
                 {
@@ -2535,7 +2613,7 @@ public partial class MainWindow : Window, IInstallUi
                 {
                     while (true)
                     {
-                        var sourceSize = await Task.Run(() => AppDiskUsageService.GetDirectorySize(win.FolderName));
+                        var sourceSize = await Task.Run(() => AppDiskUsageService.GetDirectorySize(sourceFolder));
                         var required = (long)(sourceSize * 1.1);
                         var available = AppDiskUsageService.GetAvailableFreeSpace(CustomAppService.CustomAppsDir);
                         if (available < required)
@@ -2554,8 +2632,8 @@ public partial class MainWindow : Window, IInstallUi
                 if (isInPlace)
                 {
                     importResult = await CustomAppService.ImportAppAsync(
-                        win.FolderName,
-                        win.ExeFile,
+                        sourceFolder,
+                        exeFile,
                         win.Name,
                         win.Description,
                         win.Website,
@@ -2570,15 +2648,17 @@ public partial class MainWindow : Window, IInstallUi
                         downloadPath: win.DownloadPath,
                         downloadFile: win.DownloadFile,
                         downloadFileMtime: win.DownloadFileMtime,
-                        updateEnabled: win.UpdateEnabled ?? true);
+                        updateEnabled: win.UpdateEnabled ?? true,
+                        downloadPathCompanion: win.DownloadPathCompanion,
+                        downloadFileCompanion: win.DownloadFileCompanion);
                 }
                 else
                 {
-                    var copyDialog = new CopyProgressDialog(win.FolderName);
+                    var copyDialog = new CopyProgressDialog(sourceFolder);
                     var copyProgress = new Progress<CopyProgress>(copyDialog.Report);
                     var importTask = CustomAppService.ImportAppAsync(
-                        win.FolderName,
-                        win.ExeFile,
+                        sourceFolder,
+                        exeFile,
                         win.Name,
                         win.Description,
                         win.Website,
@@ -2595,7 +2675,9 @@ public partial class MainWindow : Window, IInstallUi
                         win.DownloadPath,
                         win.DownloadFile,
                         win.DownloadFileMtime,
-                        win.UpdateEnabled ?? true);
+                        win.UpdateEnabled ?? true,
+                        win.DownloadPathCompanion,
+                        win.DownloadFileCompanion);
                     _ = importTask.ContinueWith(t =>
                                                     Dispatcher.UIThread.Post(t.IsCompletedSuccessfully
                                                                                  ? copyDialog.NotifyDone
@@ -2639,7 +2721,7 @@ public partial class MainWindow : Window, IInstallUi
                     win.DisplayVersion,
                     win.Version,
                     win.UpdateDate,
-                    win.ExeFile,
+                    exeFile,
                     string.Empty,
                     string.Empty,
                     string.Empty,
@@ -2650,6 +2732,18 @@ public partial class MainWindow : Window, IInstallUi
                 var newNode = vm.AddCustomApp(entry, icon);
                 var appDir = Path.Combine(CustomAppService.CustomAppsDir, folderName);
                 _ = ScanAndCacheNodeSizeAsync(newNode, appDir);
+                UpdateInstallFilterButton();
+
+                if (isolationTempFolder is null || mode != ImportMode.Move || originalAppImagePath is null)
+                    return;
+                try
+                {
+                    File.Delete(originalAppImagePath);
+                }
+                catch (Exception ex)
+                {
+                    Log.Write(string.Format(LogText.Main.ImportSourceDeleteFailedFormat, win.Name, ex.Message));
+                }
             }
             catch (OperationCanceledException)
             {
@@ -2659,6 +2753,20 @@ public partial class MainWindow : Window, IInstallUi
             {
                 Log.Write(string.Format(LogText.Main.AddCustomAppFailedFormat, ex.Message));
                 await ShowDialog(UiText.Dialog.MainAddCustomAppFailed, ex.Message, UiText.Button.Ok);
+            }
+            finally
+            {
+                if (isolationTempFolder is not null)
+                {
+                    try
+                    {
+                        if (Directory.Exists(isolationTempFolder)) Directory.Delete(isolationTempFolder, true);
+                    }
+                    catch
+                    {
+                        /* best-effort cleanup */
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -2721,9 +2829,11 @@ public partial class MainWindow : Window, IInstallUi
             var nodeMap = vm.AllNodes
                             .GroupBy(n => n.SectionName, StringComparer.OrdinalIgnoreCase)
                             .ToDictionary(g => g.Key, g => g.First().Name, StringComparer.OrdinalIgnoreCase);
-            altNames = notice.Alternatives
-                             .Select(key => nodeMap.GetValueOrDefault(key, key))
-                             .ToArray();
+            altNames =
+            [
+                .. notice.Alternatives
+                         .Select(key => nodeMap.GetValueOrDefault(key, key))
+            ];
         }
 
         var dlg = new SecurityNoticeDialog(notice, altNames)
@@ -3393,6 +3503,39 @@ public partial class MainWindow : Window, IInstallUi
         catch (Exception ex)
         {
             Log.Write(string.Format(LogText.Main.InstallFilterPointerReleasedFailedFormat, ex.Message));
+        }
+    }
+
+    private static int CountAppImages(string folder)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(folder, "*.AppImage", SearchOption.TopDirectoryOnly).Count();
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static bool FolderHasNonAppImageContent(string folder, string selectedAppImageRelPath)
+    {
+        try
+        {
+            var selectedFull = Path.GetFullPath(Path.Combine(folder, selectedAppImageRelPath));
+            foreach (var entry in Directory.EnumerateFileSystemEntries(folder, "*", SearchOption.TopDirectoryOnly))
+            {
+                if (Directory.Exists(entry))
+                    return true;
+                if (!string.Equals(Path.GetFullPath(entry), selectedFull, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
         }
     }
 

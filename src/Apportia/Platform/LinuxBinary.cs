@@ -42,4 +42,35 @@ public static class LinuxBinary
         EnsureExecutable(candidate);
         return candidate;
     }
+
+    public static string? TryResolveAppImage(string exePath)
+    {
+        if (exePath.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) && File.Exists(exePath))
+        {
+            EnsureExecutable(exePath);
+            return exePath;
+        }
+
+        var baseName = exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? exePath[..^4]
+            : exePath;
+
+        var sibling = baseName + ".AppImage";
+        if (File.Exists(sibling))
+        {
+            EnsureExecutable(sibling);
+            return sibling;
+        }
+
+        var dir = Path.GetDirectoryName(exePath);
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            return null;
+
+        var any = Directory.EnumerateFiles(dir, "*.AppImage", SearchOption.TopDirectoryOnly).FirstOrDefault();
+        if (any is null)
+            return null;
+
+        EnsureExecutable(any);
+        return any;
+    }
 }

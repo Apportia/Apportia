@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
 using Apportia.Platform;
+using Apportia.Platform.AppImage;
 using Apportia.Services;
 using Apportia.Text;
 using Apportia.Ui;
@@ -44,6 +45,8 @@ public partial class GitHubImportDialog : Window
     public string UpdateDate { get; private set; } = string.Empty;
     public string DownloadPath { get; private set; } = string.Empty;
     public string DownloadFile { get; private set; } = string.Empty;
+    public string DownloadPathCompanion { get; private set; } = string.Empty;
+    public string DownloadFileCompanion { get; private set; } = string.Empty;
     public DateTime? DownloadFileMtime { get; private set; }
     public bool UpdateEnabled { get; private set; } = true;
 
@@ -117,6 +120,7 @@ public partial class GitHubImportDialog : Window
 
             AssetCombo.ItemsSource = _assets.Select(a => a.Name).ToList();
             AssetCombo.SelectedIndex = _assets.Count > 0 ? 0 : -1;
+            RefreshCompanionAssetCombo();
 
             ReleasePanel.IsVisible = true;
             DownloadButton.IsVisible = _assets.Count > 0;
@@ -139,10 +143,18 @@ public partial class GitHubImportDialog : Window
                 return;
 
             var asset = _assets[AssetCombo.SelectedIndex];
+            var companion = SelectedCompanionAsset();
+            if (companion is not null)
+            {
+                await DownloadPairedAsync(asset, companion);
+                return;
+            }
+
             var isPaf = asset.Name.EndsWith(".paf.exe", StringComparison.OrdinalIgnoreCase);
-            var isSevenZip = !isPaf && asset.Name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
-            var isZip = !isPaf && asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
-            if (!isZip && !isSevenZip && !isPaf)
+            var isAppImage = !isPaf && asset.Name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase);
+            var isSevenZip = !isPaf && !isAppImage && asset.Name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
+            var isZip = !isPaf && !isAppImage && asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+            if (!isZip && !isSevenZip && !isPaf && !isAppImage)
             {
                 ShowError(UiText.Dialog.GitHubImportUnsupportedAsset);
                 return;
@@ -156,7 +168,10 @@ public partial class GitHubImportDialog : Window
             }
 
             var repo = RepoBox.Text?.Trim() ?? string.Empty;
-            var extension = isPaf ? ".paf.exe" : isSevenZip ? ".7z" : ".zip";
+            var extension = isPaf ? ".paf.exe"
+                : isAppImage ? ".AppImage"
+                : isSevenZip ? ".7z"
+                : ".zip";
             var tempZip = Path.Combine(Path.GetTempPath(), $"apportia_gh_{Guid.NewGuid():N}{extension}");
 
             try
@@ -246,6 +261,53 @@ public partial class GitHubImportDialog : Window
                         return;
                     }
                 }
+                else if (isAppImage)
+                {
+                    ShowStatus(UiText.Dialog.GitHubImportInstalling);
+
+                    var sectionBase = await DeriveAppImageSectionNameAsync(tempZip, repo);
+                    folderName = CustomAppService.ReserveUniqueFolderName(sectionBase);
+                    destDir = Path.Combine(CustomAppService.CustomAppsDir, folderName);
+                    try
+                    {
+                        Directory.CreateDirectory(destDir);
+                        var destFile = Path.Combine(destDir, folderName + ".AppImage");
+                        File.Move(tempZip, destFile);
+                        if (OperatingSystem.IsLinux())
+                        {
+                            try
+                            {
+                                var mode = File.GetUnixFileMode(destFile);
+                                File.SetUnixFileMode(destFile,
+                                                     mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+                            }
+                            catch
+                            {
+                                // launch will re-fail if chmod didn't take
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (Directory.Exists(destDir))
+                        {
+                            try
+                            {
+                                Directory.Delete(destDir, true);
+                            }
+                            catch
+                            {
+                                // best-effort cleanup
+                            }
+                        }
+
+                        ShowError($"{UiText.Dialog.GitHubImportInstallFailed}\n\n{ex.Message}");
+                        DownloadButton.IsEnabled = true;
+                        FetchButton.IsEnabled = true;
+                        HideStatus();
+                        return;
+                    }
+                }
                 else
                 {
                     ShowStatus(UiText.Dialog.GitHubImportExtracting);
@@ -315,6 +377,232 @@ public partial class GitHubImportDialog : Window
         }
     }
 
+    // AppImage keeps its asset name — ImportAppAsync renames it after exe selection
+    private async Task DownloadPairedAsync(GhAsset primary, GhAsset companion)
+    {
+        var repo = RepoBox.Text?.Trim() ?? string.Empty;
+        var companionIsSevenZip = companion.Name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
+        var sevenZipPath = companionIsSevenZip ? AppDeployService.FindSevenZip(AppDeployService.AppsDir) : null;
+        if (companionIsSevenZip && sevenZipPath == null)
+        {
+            ShowError(UiText.Dialog.GitHubImportSevenZipMissing);
+            return;
+        }
+
+        var tempPrimary = Path.Combine(Path.GetTempPath(), $"apportia_gh_{Guid.NewGuid():N}.AppImage");
+        var tempCompanion = Path.Combine(Path.GetTempPath(),
+                                         $"apportia_gh_{Guid.NewGuid():N}{(companionIsSevenZip ? ".7z" : ".zip")}");
+
+        string? destDir = null;
+        var success = false;
+        try
+        {
+            HideError();
+            DownloadButton.IsEnabled = false;
+            FetchButton.IsEnabled = false;
+            ShowStatus(string.Format(UiText.Dialog.GitHubImportDownloadingFormat, $"{primary.Name} + {companion.Name}"));
+
+            var dlPrimary = GitHubClient.DownloadAssetAsync(primary.DownloadUrl, tempPrimary);
+            var dlCompanion = GitHubClient.DownloadAssetAsync(companion.DownloadUrl, tempCompanion);
+            await Task.WhenAll(dlPrimary, dlCompanion);
+            if (!dlPrimary.Result || !dlCompanion.Result)
+            {
+                ShowError(UiText.Dialog.GitHubImportDownloadFailed);
+                return;
+            }
+
+            if (!await VerifyHashAsync(repo, primary, tempPrimary) ||
+                !await VerifyHashAsync(repo, companion, tempCompanion))
+            {
+                ShowError(UiText.Dialog.InstallHashMismatchBody);
+                return;
+            }
+
+            ShowStatus(UiText.Dialog.GitHubImportInstalling);
+
+            var sectionBase = await DeriveAppImageSectionNameAsync(tempPrimary, repo);
+            var folderName = CustomAppService.ReserveUniqueFolderName(sectionBase);
+            destDir = Path.Combine(CustomAppService.CustomAppsDir, folderName);
+            Directory.CreateDirectory(destDir);
+
+            var primaryDest = Path.Combine(destDir, primary.Name);
+            File.Move(tempPrimary, primaryDest);
+            if (OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    var mode = File.GetUnixFileMode(primaryDest);
+                    File.SetUnixFileMode(primaryDest,
+                                         mode | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+                }
+                catch
+                {
+                    // launch will re-fail if chmod didn't take
+                }
+            }
+
+            ShowStatus(UiText.Dialog.GitHubImportExtracting);
+            if (companionIsSevenZip)
+                await AppDeployService.ExtractAsync(sevenZipPath!, tempCompanion, destDir);
+            else
+                await Task.Run(() => ZipFile.ExtractToDirectory(tempCompanion, destDir));
+
+            ExtractedFolder = destDir;
+            Version = GitHubVersion.Derive(_release!.TagName, _release.PublishedAt);
+            DisplayVersion = _release.TagName;
+            var publishedLocal = _release.PublishedAt?.LocalDateTime ?? DateTime.Today;
+            UpdateDate = publishedLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var baseUrl = $"https://github.com/{OwnerBox.Text?.Trim()}/{repo}";
+            DownloadPath = baseUrl;
+            DownloadFile = primary.Name;
+            DownloadPathCompanion = baseUrl;
+            DownloadFileCompanion = companion.Name;
+            DownloadFileMtime = publishedLocal;
+            UpdateEnabled = AutoUpdateCheck.IsChecked == true;
+            Success = true;
+            success = true;
+            Close();
+        }
+        catch (Exception ex)
+        {
+            ShowError($"{UiText.Dialog.GitHubImportInstallFailed}\n\n{ex.Message}");
+        }
+        finally
+        {
+            if (!success && destDir is not null && Directory.Exists(destDir))
+            {
+                try
+                {
+                    Directory.Delete(destDir, true);
+                }
+                catch
+                {
+                    // best-effort cleanup
+                }
+            }
+
+            foreach (var tmp in new[] { tempPrimary, tempCompanion })
+            {
+                try
+                {
+                    if (File.Exists(tmp))
+                        File.Delete(tmp);
+                }
+                catch
+                {
+                    // best-effort cleanup
+                }
+            }
+
+            if (!success)
+            {
+                DownloadButton.IsEnabled = true;
+                FetchButton.IsEnabled = true;
+                HideStatus();
+            }
+        }
+    }
+
+    private async Task<bool> VerifyHashAsync(string repo, GhAsset asset, string tempFile)
+    {
+        var sha256 = asset.Sha256Hex;
+        if (sha256.Length == 0 || AppDeployService.VerifyHash(tempFile, sha256) != HashResult.Invalid)
+            return true;
+        if (_confirmHashMismatch is null)
+            return false;
+        return await _confirmHashMismatch(repo, repo, asset.Name, sha256, tempFile);
+    }
+
+    private static async Task<string> DeriveAppImageSectionNameAsync(string appImagePath, string repoFallback)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                var metadata = await AppImageInspector.InspectAsync(appImagePath);
+                if (metadata is not null)
+                {
+                    if (!string.IsNullOrEmpty(metadata.IconTempPath))
+                    {
+                        try
+                        {
+                            File.Delete(metadata.IconTempPath);
+                        }
+                        catch
+                        {
+                            // tmpfs sweeps the leftover on next boot
+                        }
+                    }
+
+                    var sanitized = CustomAppService.SanitizeSectionName(metadata.Name);
+                    if (sanitized.Length >= CustomAppService.MinSectionNameLength)
+                        return sanitized;
+                }
+            }
+            catch
+            {
+                // fall back to repo name
+            }
+        }
+
+        var repoSanitized = CustomAppService.SanitizeSectionName(repoFallback);
+        return repoSanitized.Length >= CustomAppService.MinSectionNameLength ? repoSanitized : repoFallback;
+    }
+
+    private void OnPrimaryAssetSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        RefreshCompanionAssetCombo();
+    }
+
+    private void RefreshCompanionAssetCombo()
+    {
+        if (CompanionAssetCombo is null || CompanionAssetLabel is null)
+            return;
+
+        var primaryIsAppImage = AssetCombo.SelectedIndex >= 0 &&
+                                AssetCombo.SelectedIndex < _assets.Count &&
+                                _assets[AssetCombo.SelectedIndex].Name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase);
+
+        if (!primaryIsAppImage)
+        {
+            CompanionAssetCombo.ItemsSource = null;
+            CompanionAssetCombo.SelectedIndex = -1;
+            CompanionAssetCombo.IsVisible = false;
+            CompanionAssetLabel.IsVisible = false;
+            return;
+        }
+
+        var primaryIndex = AssetCombo.SelectedIndex;
+        var candidates = _assets
+                         .Where((a, i) => i != primaryIndex && IsCompanionCandidate(a.Name))
+                         .Select(a => a.Name)
+                         .ToList();
+
+        if (candidates.Count == 0)
+        {
+            CompanionAssetCombo.ItemsSource = null;
+            CompanionAssetCombo.SelectedIndex = -1;
+            CompanionAssetCombo.IsVisible = false;
+            CompanionAssetLabel.IsVisible = false;
+            return;
+        }
+
+        candidates.Insert(0, string.Empty);
+        CompanionAssetCombo.ItemsSource = candidates;
+        CompanionAssetCombo.SelectedIndex = 0;
+        CompanionAssetCombo.IsVisible = true;
+        CompanionAssetLabel.IsVisible = true;
+    }
+
+    private GhAsset? SelectedCompanionAsset()
+    {
+        if (CompanionAssetCombo.SelectedIndex <= 0)
+            return null;
+        if (CompanionAssetCombo.SelectedItem is not string name || name.Length == 0)
+            return null;
+        return _assets.FirstOrDefault(a => a.Name == name);
+    }
+
     private void OnCancel(object? sender, RoutedEventArgs e)
     {
         Close();
@@ -377,9 +665,7 @@ public partial class GitHubImportDialog : Window
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
             last = await GitHubClient.FetchLatestReleaseAsync(repo, allowAtomFallback: false);
-            if (last.Release is not null && last.Release.Assets.Count > 0)
-                return last;
-            if (attempt == maxAttempts)
+            if (last.Release is not null && last.Release.Assets.Count > 0 || attempt == maxAttempts)
                 return last;
             ShowStatus(string.Format(UiText.Dialog.GitHubImportRetryingFormat, attempt, maxAttempts));
             await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt));
@@ -389,7 +675,7 @@ public partial class GitHubImportDialog : Window
         return last;
     }
 
-    private static IEnumerable<string> SplitSegments(string? input)
+    private static string[] SplitSegments(string? input)
     {
         var trimmed = input?.Trim() ?? string.Empty;
         if (trimmed.Length == 0)
@@ -400,11 +686,21 @@ public partial class GitHubImportDialog : Window
         return trimmed.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
     }
 
+    private static bool IsCompanionCandidate(string name)
+    {
+        if (name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsSupportedAsset(string name, bool sevenZipAvailable)
     {
         if (ContainsAny(name, ExcludedKeywords))
             return false;
         if (name.EndsWith(".paf.exe", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
             return true;
         if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             return true;
@@ -413,7 +709,16 @@ public partial class GitHubImportDialog : Window
 
     private static (int Type, int Portable, int Arch) AssetSortKey(string name)
     {
-        var type = name.EndsWith(".paf.exe", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+        var isAppImage = name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase);
+        var isPaf = name.EndsWith(".paf.exe", StringComparison.OrdinalIgnoreCase);
+        // on non-Linux, AppImage sinks to the bottom
+        var type = (isPaf, isAppImage, OperatingSystem.IsLinux()) switch
+        {
+            (_, true, true) => 0,
+            (true, _, _) => 0,
+            (_, true, false) => 2,
+            _ => 1
+        };
         var portable = name.Contains("portable", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
         int arch;
         if (ContainsAny(name, Arch64Keywords))
@@ -429,9 +734,6 @@ public partial class GitHubImportDialog : Window
 
     private static bool ContainsAny(string name, string[] needles)
     {
-        foreach (var n in needles)
-            if (name.Contains(n, StringComparison.OrdinalIgnoreCase))
-                return true;
-        return false;
+        return needles.Any(n => name.Contains(n, StringComparison.OrdinalIgnoreCase));
     }
 }

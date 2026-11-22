@@ -45,7 +45,16 @@
             <TextBlock Text="{x:Static text:UiText+Header.GhAsset}"
                        FontSize="11" Foreground="{DynamicResource AppSubTextBrush}"
                        Margin="0,8,0,2" />
-            <ComboBox x:Name="AssetCombo" HorizontalAlignment="Stretch" />
+            <ComboBox x:Name="AssetCombo" HorizontalAlignment="Stretch"
+                      SelectionChanged="OnPrimaryAssetSelectionChanged" />
+
+            <TextBlock x:Name="CompanionAssetLabel"
+                       Text="{x:Static text:UiText+Header.GhCompanionAsset}"
+                       FontSize="11" Foreground="{DynamicResource AppSubTextBrush}"
+                       Margin="0,8,0,2"
+                       IsVisible="False" />
+            <ComboBox x:Name="CompanionAssetCombo" HorizontalAlignment="Stretch"
+                      IsVisible="False" />
 
             <CheckBox x:Name="AutoUpdateCheck"
                       Content="{x:Static text:UiText+Dialog.GitHubImportAutoUpdateLabel}"

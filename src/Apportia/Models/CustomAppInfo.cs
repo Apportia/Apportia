@@ -19,6 +19,8 @@ public sealed class CustomAppInfo
     public string UpdateDate { get; set; } = string.Empty;
     public string DownloadPath { get; set; } = string.Empty;
     public string DownloadFile { get; set; } = string.Empty;
+    public string DownloadPathCompanion { get; set; } = string.Empty;
+    public string DownloadFileCompanion { get; set; } = string.Empty;
     public bool UpdateEnabled { get; set; } = true;
     public string[] LeftoverKnown { get; set; } = [];
     public string[] LeftoverDelete { get; set; } = [];
@@ -54,6 +56,8 @@ public sealed class CustomAppInfoConverter : JsonConverter<CustomAppInfo>
                 case nameof(CustomAppInfo.UpdateDate): info.UpdateDate = reader.GetString() ?? ""; break;
                 case nameof(CustomAppInfo.DownloadPath): info.DownloadPath = reader.GetString() ?? ""; break;
                 case nameof(CustomAppInfo.DownloadFile): info.DownloadFile = reader.GetString() ?? ""; break;
+                case nameof(CustomAppInfo.DownloadPathCompanion): info.DownloadPathCompanion = reader.GetString() ?? ""; break;
+                case nameof(CustomAppInfo.DownloadFileCompanion): info.DownloadFileCompanion = reader.GetString() ?? ""; break;
                 case nameof(CustomAppInfo.UpdateEnabled): info.UpdateEnabled = reader.GetBoolean(); break;
                 case nameof(CustomAppInfo.LeftoverKnown): info.LeftoverKnown = ReadStringArray(ref reader); break;
                 case nameof(CustomAppInfo.LeftoverDelete): info.LeftoverDelete = ReadStringArray(ref reader); break;
@@ -81,6 +85,8 @@ public sealed class CustomAppInfoConverter : JsonConverter<CustomAppInfo>
         WriteString(writer, nameof(value.UpdateDate), value.UpdateDate);
         WriteString(writer, nameof(value.DownloadPath), value.DownloadPath);
         WriteString(writer, nameof(value.DownloadFile), value.DownloadFile);
+        WriteString(writer, nameof(value.DownloadPathCompanion), value.DownloadPathCompanion);
+        WriteString(writer, nameof(value.DownloadFileCompanion), value.DownloadFileCompanion);
         if (!value.UpdateEnabled)
             writer.WriteBoolean(nameof(value.UpdateEnabled), false);
         WriteArray(writer, nameof(value.LeftoverKnown), value.LeftoverKnown);

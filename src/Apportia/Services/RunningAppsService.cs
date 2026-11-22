@@ -65,9 +65,51 @@ public static class RunningAppsService
         var failed = new List<int>();
         if (list.Count == 0)
             return failed;
+        if (OperatingSystem.IsLinux())
+            list = ExpandWithDescendantsLinux(list);
         failed.AddRange(SortLeafFirst(list).Where(pid => !TryKill(pid) && ProcessStillAlive(pid)));
         _ = Task.Run(Poll);
         return failed;
+    }
+
+    // AppImage forks its payload under /tmp/.mount_XXX; without descendants Terminate orphans it
+    private static List<int> ExpandWithDescendantsLinux(List<int> seeds)
+    {
+        var childrenByParent = new Dictionary<int, List<int>>();
+        try
+        {
+            foreach (var procDir in Directory.EnumerateDirectories("/proc"))
+            {
+                var name = Path.GetFileName(procDir);
+                if (name.Length == 0 || !char.IsDigit(name[0]))
+                    continue;
+                if (!int.TryParse(name, out var pid))
+                    continue;
+                var ppid = TryGetParentPidLinux(pid);
+                if (ppid is not { } p)
+                    continue;
+                if (!childrenByParent.TryGetValue(p, out var list))
+                    childrenByParent[p] = list = [];
+                list.Add(pid);
+            }
+        }
+        catch
+        {
+            return seeds;
+        }
+
+        var result = new HashSet<int>(seeds);
+        var queue = new Queue<int>(seeds);
+        while (queue.TryDequeue(out var pid))
+        {
+            if (!childrenByParent.TryGetValue(pid, out var kids))
+                continue;
+            foreach (var kid in kids)
+                if (result.Add(kid))
+                    queue.Enqueue(kid);
+        }
+
+        return result.ToList();
     }
 
     public static void KillPidsWithElevation(IEnumerable<int> pids)
@@ -265,13 +307,15 @@ public static class RunningAppsService
                 var cmdlinePath = Path.Combine(procDir, "cmdline");
                 var cmdline = File.Exists(cmdlinePath) ? File.ReadAllText(cmdlinePath) : string.Empty;
                 var cwd = ReadLink(Path.Combine(procDir, "cwd"));
+                var exe = ReadLink(Path.Combine(procDir, "exe"));
 
                 if (!Matches(cmdline, cwd, sectionName, bases, wineBases))
                     continue;
                 var comm = ReadComm(procDir);
                 if (IsPortableLauncher(cmdline, comm) || IsWineInternal(cmdline))
                     continue;
-                if (!SectionContainsExe(sectionName, GetProcessExeName(cmdline, comm), bases))
+                if (!IsAppImagePayload(exe, cwd, sectionName, bases) &&
+                    !SectionContainsExe(sectionName, GetProcessExeName(cmdline, comm), bases))
                     continue;
 
                 var pretty = cmdline.Replace('\0', ' ').TrimEnd();
@@ -284,6 +328,18 @@ public static class RunningAppsService
         }
 
         return result;
+    }
+
+    // AppImage payload exe lives outside the section; match via /tmp/.mount_ + cwd
+    private static bool IsAppImagePayload(string? exe, string? cwd, string sectionName, List<string> bases)
+    {
+        if (string.IsNullOrEmpty(exe) || !exe.StartsWith("/tmp/.mount_", StringComparison.Ordinal))
+            return false;
+        if (string.IsNullOrEmpty(cwd))
+            return false;
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        TryExtractSection(cwd, bases, '/', found);
+        return found.Contains(sectionName);
     }
 
     [SupportedOSPlatform("windows")]
@@ -538,6 +594,7 @@ public static class RunningAppsService
                 var cmdlinePath = Path.Combine(procDir, "cmdline");
                 var cmdline = File.Exists(cmdlinePath) ? File.ReadAllText(cmdlinePath) : string.Empty;
                 var cwd = ReadLink(Path.Combine(procDir, "cwd"));
+                var exe = ReadLink(Path.Combine(procDir, "exe"));
 
                 var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 TryExtractSection(cmdline, bases, '/', candidates);
@@ -550,8 +607,9 @@ public static class RunningAppsService
 
                 var comm = ReadComm(procDir);
                 var exeName = GetProcessExeName(cmdline, comm);
+                var isAppImagePayload = !string.IsNullOrEmpty(exe) && exe.StartsWith("/tmp/.mount_", StringComparison.Ordinal);
 
-                foreach (var section in candidates.Where(section => SectionContainsExe(section, exeName, bases)))
+                foreach (var section in candidates.Where(section => isAppImagePayload || SectionContainsExe(section, exeName, bases)))
                     result.Add(section);
             }
             catch

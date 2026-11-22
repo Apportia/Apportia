@@ -73,6 +73,7 @@ public static class UiText
         public const string CustomAppSectionExists = "A custom app with this section name already exists.";
         public const string CustomAppSectionRunning = "The app must be closed before the section name can be changed.";
         public const string CustomAppSectionTooShort = "The section name must be at least 3 characters long.";
+        public const string CustomAppNoLaunchableInFolder = "No executable (.exe, .bat, .cmd, .vbs, .jar, .AppImage) was found in the selected folder.";
         public const string CustomAppSelectExe = "Please select an executable.";
         public const string CustomAppSelectFolder = "Please select an app folder.";
         public const string CustomAppSelectIcon = "Please select an icon.";
@@ -304,6 +305,10 @@ public static class UiText
         public const string MainDeleteFolderTitle = "Delete Folder";
         public const string MainImportFromBody = "Where should Apportia import the app from?";
         public const string MainImportFromTitle = "Import App";
+        public const string MainImportAppImageScopeBodyFormat = "\"{0}\" contains additional files next to the AppImage.\n\nImport the whole folder, or only the AppImage?";
+        public const string MainImportAppImageScopeTitle = "Import Scope";
+        public const string MainImportMultipleAppImagesBody = "The selected folder contains multiple AppImage files, but each app can only be linked to a single AppImage.\n\nOnly the AppImage you chose will be imported; the rest of the folder stays untouched.";
+        public const string MainImportMultipleAppImagesTitle = "Multiple AppImages Found";
         public const string MainImportMoveOrCopyBodyFormat = "How do you want to import \"{0}\" into your custom apps?\n\nMove: original folder is removed after import.\nCopy: original folder is left in place.";
         public const string MainImportMoveOrCopyTitle = "Move or Copy?";
         public const string MainImportSourceDeleteFailedFormat = "Import copied \"{0}\" successfully, but the original folder could not be deleted:\n\n{1}";
@@ -485,6 +490,7 @@ public static class UiText
 
         // GitHubImportDialog labels
         public const string GhAsset = "Asset";
+        public const string GhCompanionAsset = "Companion Asset (other OS)";
         public const string GhName = "Release";
         public const string GhOwner = "User / Organization";
         public const string GhPublished = "Published";
@@ -569,6 +575,8 @@ public static class UiText
         public const string Fetch = "Fetch";
         public const string ImportGitHub = "GitHub";
         public const string ImportLocal = "Local";
+        public const string ImportAppImageOnly = "Only AppImage";
+        public const string ImportWholeFolder = "Whole Folder";
         public const string GotIt = "Got it!";
         public const string Install = "Install";
         public const string InstallUpdate = "Install Update";

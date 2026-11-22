@@ -1,6 +1,8 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Apportia.Models;
 using Apportia.Text;
@@ -23,8 +25,7 @@ public static class CustomAppService
     private static readonly Lock DbGate = new();
     private static Dictionary<string, CustomAppInfo>? _cache;
 
-    private static readonly char[] InvalidSectionChars =
-        ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    private static readonly SearchValues<char> InvalidSectionChars = SearchValues.Create("<>:\"/\\|?*");
 
     private static readonly HashSet<string> ReservedSectionNames =
     [
@@ -135,7 +136,9 @@ public static class CustomAppService
         string? downloadPath = null,
         string? downloadFile = null,
         DateTime? downloadFileMtime = null,
-        bool updateEnabled = true)
+        bool updateEnabled = true,
+        string? downloadPathCompanion = null,
+        string? downloadFileCompanion = null)
     {
         Directory.CreateDirectory(CustomAppsDir);
 
@@ -189,20 +192,73 @@ public static class CustomAppService
         }
         catch (OperationCanceledException)
         {
-            if (!isInPlace)
+            if (isInPlace)
+                throw;
+            try
             {
-                try
-                {
-                    if (Directory.Exists(destDir))
-                        Directory.Delete(destDir, true);
-                }
-                catch
-                {
-                    // Best-effort cleanup after user cancel; partial files may remain if in use.
-                }
+                if (Directory.Exists(destDir))
+                    Directory.Delete(destDir, true);
+            }
+            catch
+            {
+                // Best-effort cleanup after user cancel; partial files may remain if in use.
             }
 
             throw;
+        }
+
+        var isPaired = !string.IsNullOrEmpty(downloadFileCompanion);
+        if (isPaired)
+        {
+            // AppImage shares the .exe basename so RunCustomApp can extension-swap at launch
+            var exeInDir = Directory.EnumerateFiles(destDir, "*.exe", SearchOption.TopDirectoryOnly).FirstOrDefault();
+            var appImgInDir = Directory.EnumerateFiles(destDir, "*.AppImage", SearchOption.TopDirectoryOnly).FirstOrDefault();
+            if (exeInDir is not null && appImgInDir is not null)
+            {
+                var exeBase = Path.GetFileNameWithoutExtension(exeInDir);
+                var targetRel = exeBase + ".AppImage";
+                var targetPath = Path.Combine(destDir, targetRel);
+                if (!string.Equals(appImgInDir, targetPath, StringComparison.Ordinal) && !File.Exists(targetPath))
+                {
+                    try
+                    {
+                        File.Move(appImgInDir, targetPath);
+                        var oldName = Path.GetFileName(appImgInDir);
+                        if (string.Equals(exeFile, oldName, StringComparison.OrdinalIgnoreCase))
+                            exeFile = targetRel;
+                        if (string.Equals(versionSource, oldName, StringComparison.OrdinalIgnoreCase))
+                            versionSource = targetRel;
+                    }
+                    catch
+                    {
+                        // best-effort rename; original names still launch fine
+                    }
+                }
+            }
+        }
+        else if (exeFile.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+        {
+            // pin on-disk name to the section so updates don't orphan the launch path
+            var desiredRel = folderName + ".AppImage";
+            if (!string.Equals(exeFile, desiredRel, StringComparison.Ordinal))
+            {
+                var currentPath = Path.Combine(destDir, exeFile);
+                var desiredPath = Path.Combine(destDir, desiredRel);
+                if (File.Exists(currentPath) && !File.Exists(desiredPath))
+                {
+                    try
+                    {
+                        File.Move(currentPath, desiredPath);
+                        if (string.Equals(versionSource, exeFile, StringComparison.OrdinalIgnoreCase))
+                            versionSource = desiredRel;
+                        exeFile = desiredRel;
+                    }
+                    catch
+                    {
+                        // best-effort rename; original filename still launches fine
+                    }
+                }
+            }
         }
 
         await Task.Run(() =>
@@ -244,10 +300,22 @@ public static class CustomAppService
             UpdateDate = updateDate,
             DownloadPath = downloadPath ?? string.Empty,
             DownloadFile = downloadFile ?? string.Empty,
+            DownloadPathCompanion = downloadPathCompanion ?? string.Empty,
+            DownloadFileCompanion = downloadFileCompanion ?? string.Empty,
             UpdateEnabled = updateEnabled
         };
         UpsertEntry(folderName, info);
         return new ImportResult(folderName, sourceDeleteError);
+    }
+
+    public static string SanitizeSectionName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+        var buf = new StringBuilder(raw.Length);
+        foreach (var c in raw.Trim().Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_'))
+            buf.Append(c);
+        return buf.ToString();
     }
 
     public static string ReserveUniqueFolderName(string baseName)
@@ -298,17 +366,10 @@ public static class CustomAppService
             return UiText.Dialog.CustomAppEnterSection;
         if (name.Length < MinSectionNameLength)
             return UiText.Dialog.CustomAppSectionTooShort;
-        if (name.IndexOfAny(InvalidSectionChars) >= 0)
-            return UiText.Dialog.CustomAppInvalidSection;
-        foreach (var c in name)
-        {
-            if (c < 32)
-                return UiText.Dialog.CustomAppInvalidSection;
-        }
-
-        if (name.EndsWith('.') || name.EndsWith(' '))
-            return UiText.Dialog.CustomAppInvalidSection;
-        if (ReservedSectionNames.Contains(name))
+        if (name.IndexOfAny(InvalidSectionChars) >= 0 ||
+            name.Any(c => c < 32) ||
+            name.EndsWith('.') || name.EndsWith(' ') ||
+            ReservedSectionNames.Contains(name))
             return UiText.Dialog.CustomAppInvalidSection;
 
         if (!string.IsNullOrEmpty(currentSection) &&
@@ -316,23 +377,15 @@ public static class CustomAppService
             return null;
 
         var db = LoadDatabase();
-        foreach (var key in db.Keys)
-        {
-            if (string.Equals(key, name, StringComparison.OrdinalIgnoreCase))
-                return UiText.Dialog.CustomAppSectionExists;
-        }
-
-        if (currentSection != null && Directory.Exists(CustomAppsDir))
-        {
-            foreach (var dir in Directory.EnumerateDirectories(CustomAppsDir))
-            {
-                var folder = Path.GetFileName(dir);
-                if (string.Equals(folder, name, StringComparison.OrdinalIgnoreCase))
-                    return UiText.Dialog.CustomAppSectionExists;
-            }
-        }
-
-        return null;
+        if (db.Keys.Any(key => string.Equals(key, name, StringComparison.OrdinalIgnoreCase)))
+            return UiText.Dialog.CustomAppSectionExists;
+        if (currentSection == null || !Directory.Exists(CustomAppsDir))
+            return null;
+        return Directory.EnumerateDirectories(CustomAppsDir)
+                        .Select(dir => Path.GetFileName(dir))
+                        .Any(folder => string.Equals(folder, name, StringComparison.OrdinalIgnoreCase))
+            ? UiText.Dialog.CustomAppSectionExists
+            : null;
     }
 
     public static async Task RenameSectionAsync(string oldName, string newName)
