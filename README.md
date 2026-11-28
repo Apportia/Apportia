@@ -33,9 +33,12 @@
     - Portable Windows apps execute transparently via Wine on Linux
     - Automatic Linux-to-Wine path conversion
         - *e.g. `/home/user/file.txt` becomes `Z:\home\user\file.txt`*
+    - Java apps (`.jar`) launch directly, with a portable or system JRE/JDK detected automatically
+    - Multiple portable installs in different locations run side by side without interfering
 - **App sources**
     - Full **PortableApps.com** catalogue, browsable and searchable — more sources planned
     - Import apps directly from a GitHub repository, with releases tracked for automatic updates
+        - *supports `.paf.exe` installers and AppImages, paired with a Windows build so each OS launches its native version*
     - Custom app import from a local folder — integrated like any catalogue app
     - Language variants — switch language packs on multi-language apps in a few clicks
     - Download mirror selection with automatic fallback if the primary mirror fails
@@ -58,17 +61,23 @@
     - Real disk usage per installed app — always visible and sortable like any other column
 - **Interface**
     - Light and dark theme, following the system or manually selected
+        - *on Linux, switchable between the native desktop palette and the built-in Windows-style palette*
     - List or tile view with adjustable font size
         - Icon size adjustable from 12 to 256 px, fetched on demand
-    - Filter and sort by name, version, release date, disk usage and more
+        - Detailed hover tooltips on tiles and list rows
+    - Filter and sort by name, size, release and update date, disk usage, last run and more
+        - Sort menu in tile view, sortable column headers in list view
         - Category filter as a full tree with subcategories, flat main categories, or ungrouped
-    - Saveable view presets to switch layouts on the fly
+    - Last run of every installed app tracked and shown, e.g. *5 minutes ago*
+    - Saveable view presets to switch layouts on the fly, each remembering its own sort order
     - Full metadata inline via the app details dialog
+    - Open an app's download origin straight from the context menu
     - Preview screenshots for every catalogue app — see how it actually looks in use before installing
     - Keyboard shortcuts throughout — e.g. `Ctrl+F` to jump to search
 - **Wine (Linux)**
     - Choose between system Wine and a bundled, isolated, portable Wine in `./Data/Linux`
     - Many Wine and Wine Staging versions downloadable and switchable in-app
+        - *variants include 64-bit, wow64, staging, staging-tkg and 32-bit, with Wine 10.20 pinned as the most stable default*
     - `WINEPREFIX` from the environment is respected when set
     - Font improvements for cleaner text rendering in Windows applications
     - Wine theme that mirrors your current Linux theme, so Windows applications blend in and feel like native Linux software
