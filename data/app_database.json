@@ -13910,15 +13910,15 @@
     "Category": "Internet",
     "SubCategory": "Chat",
     "JoinedDate": "2022-11-20",
-    "DisplayVersion": "6.3.0",
-    "PackageVersion": "6.3.0.0",
+    "DisplayVersion": "6.3.1",
+    "PackageVersion": "6.3.1.0",
     "UpdateDate": "2026-05-05",
-    "DownloadFile": "WhalebirdPortable_6.3.0.paf.exe",
-    "Hash": "2e0b0e0bdecfefa47b4f5c55a28c022496bda59baeec2dc91befee2631100078",
+    "DownloadFile": "WhalebirdPortable_6.3.1.paf.exe",
+    "Hash": "231b52ac762bd971f5ed07b6117663225cc456148d66383198d6981b80c96301",
     "DownloadPath": "https://downloads.sourceforge.net/portableapps",
     "UserAgent": "Wget/1.25.0",
-    "DownloadSize": "111",
-    "InstallSize": "451"
+    "DownloadSize": "122",
+    "InstallSize": "488"
   },
   "WhatChangedPortable": {
     "Name": "WhatChanged",
