@@ -5296,15 +5296,15 @@
     "Category": "Development",
     "SubCategory": "Text Editors & IDEs",
     "JoinedDate": "2009-10-13",
-    "DisplayVersion": "9.2.1563",
-    "PackageVersion": "9.2.1563.0",
-    "UpdateDate": "2026-12-21",
-    "DownloadFile": "gVimPortable_9.2.1563.paf.exe",
-    "Hash": "7e60de7463544ca3d8a2422baf6ef288775ec0dd8cdd3a0e61d83ffc0c82b915",
+    "DisplayVersion": "9.2.1584",
+    "PackageVersion": "9.2.1584.0",
+    "UpdateDate": "2026-12-26",
+    "DownloadFile": "gVimPortable_9.2.1584.paf.exe",
+    "Hash": "ce933dc1857d7ad58f55a5a4a7e38c10cdd4f30842b1b035634f6fe2d9e6413a",
     "DownloadPath": "https://downloads.sourceforge.net/portableapps",
     "UserAgent": "Wget/1.25.0",
-    "DownloadSize": "12",
-    "InstallSize": "53"
+    "DownloadSize": "11",
+    "InstallSize": "54"
   },
   "gVimPortableLegacyWinXP": {
     "Name": "gVim (Legacy XP)",
